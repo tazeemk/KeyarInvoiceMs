@@ -8,7 +8,6 @@ from django.contrib.auth import get_user_model
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
-from django.utils import timezone
 from PIL import Image, UnidentifiedImageError
 from rest_framework import serializers
 
@@ -221,12 +220,11 @@ class InvoiceSerializer(serializers.ModelSerializer):
         if not settings:
             raise serializers.ValidationError({"detail": "Company settings are missing."})
         customer = validated_data["customer"]
-        invoice_date = validated_data.get("invoice_date", timezone.localdate())
-        fiscal_year = f"{invoice_date.year}-{str(invoice_date.year + 1)[-2:]}" if invoice_date.month >= 4 else f"{invoice_date.year - 1}-{str(invoice_date.year)[-2:]}"
-        counter, _ = InvoiceCounter.objects.select_for_update().get_or_create(fiscal_year=fiscal_year)
+        counter, _ = InvoiceCounter.objects.select_for_update().get_or_create(fiscal_year="global")
         counter.last_number += 1
         counter.save(update_fields=["last_number"])
-        number = f"{settings.invoice_prefix}{fiscal_year}/{counter.last_number:04d}"
+        prefix = settings.invoice_prefix.strip().rstrip("/")
+        number = f"{prefix}{counter.last_number:02d}"
         invoice = Invoice.objects.create(
             **validated_data, invoice_number=number, created_by=self.context["request"].user,
             customer_name=customer.name, customer_address=customer.address, customer_gstin=customer.gstin,

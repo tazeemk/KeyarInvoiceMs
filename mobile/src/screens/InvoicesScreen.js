@@ -7,9 +7,37 @@ import { Button, Card, Empty, FormModal, Header, Input, Loading, Page, SearchInp
 import { colors } from "../theme";
 import { calculateLines, getApiMessage, isInterstate, money } from "../utils/money";
 
-function localDate() {
-  const now = new Date();
-  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+function localDate(date = new Date()) {
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+}
+
+function dateFromValue(value) {
+  const [year, month, day] = value.split("-").map(Number);
+  return new Date(year, month - 1, day);
+}
+
+function calendarDays(date) {
+  const days = Array(new Date(date.getFullYear(), date.getMonth(), 1).getDay()).fill(null);
+  const count = new Date(date.getFullYear(), date.getMonth() + 1, 0).getDate();
+  for (let day = 1; day <= count; day += 1) days.push(day);
+  while (days.length % 7) days.push(null);
+  return days;
+}
+
+function isValidDateValue(value) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const date = new Date(`${value}T00:00:00Z`);
+  return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}
+
+function itemGstRate(line, product) {
+  const hasSplitRates = [line.cgst_rate, line.sgst_rate, line.igst_rate]
+    .some((rate) => rate !== "" && rate != null);
+  if (hasSplitRates) {
+    return [line.cgst_rate, line.sgst_rate, line.igst_rate]
+      .reduce((total, rate) => total + Number(rate || 0), 0);
+  }
+  return Number(line.gst_rate === "" ? product?.gst_rate || 0 : line.gst_rate);
 }
 
 export function InvoiceListScreen({ navigation, route }) {
@@ -209,6 +237,8 @@ export function InvoiceFormScreen({ navigation, route }) {
   const [busy, setBusy] = useState(true);
   const [saving, setSaving] = useState(false);
   const [productPicker, setProductPicker] = useState(null);
+  const [showDueDatePicker, setShowDueDatePicker] = useState(false);
+  const [pickerMonth, setPickerMonth] = useState(() => dateFromValue(localDate()));
   const [form, setForm] = useState(() => invoice ? {
     customer: String(invoice.customer),
     invoice_date: invoice.invoice_date,
@@ -256,11 +286,13 @@ export function InvoiceFormScreen({ navigation, route }) {
     })();
   }, []);
 
+  const pickerType = productPicker?.type;
+  const pickerItems = pickerType === "customer" ? customers : pickerType === "product" ? products : [];
   const customer = customers.find((item) => String(item.id) === form.customer);
   const interstate = Boolean(company && customer && isInterstate(company, customer));
   const lines = form.items.map((line) => {
     const product = products.find((item) => String(item.id) === line.product);
-    return { ...line, gst_rate: line.gst_rate === "" ? Number(product?.gst_rate || 0) : Number(line.gst_rate) };
+    return { ...line, gst_rate: itemGstRate(line, product) };
   });
   const totals = calculateLines(lines, interstate);
   const cgstRate = totals.taxable ? totals.cgst * 100 / totals.taxable : 0;
@@ -280,15 +312,33 @@ export function InvoiceFormScreen({ navigation, route }) {
     setProductPicker(null);
   }
 
+  function setDueDate(date) {
+    setForm((current) => ({ ...current, due_date: localDate(date) }));
+  }
+
+  function openDueDatePicker() {
+    const date = dateFromValue(form.due_date || localDate());
+    setPickerMonth(new Date(date.getFullYear(), date.getMonth(), 1));
+    setShowDueDatePicker(true);
+  }
+
   async function submit() {
     if (!form.customer) return Alert.alert("Customer required", "Select the customer for this invoice.");
-    if (!form.invoice_date || !/^\d{4}-\d{2}-\d{2}$/.test(form.invoice_date)) return Alert.alert("Invoice date required", "Enter the date as YYYY-MM-DD.");
-    if (!form.items.length || form.items.some((line) => !line.product || !Number(line.quantity) || Number(line.quantity) <= 0)) {
+    if (!isValidDateValue(form.invoice_date)) return Alert.alert("Invoice date required", "Enter a valid date as YYYY-MM-DD.");
+    if (form.due_date && !isValidDateValue(form.due_date)) return Alert.alert("Invalid due date", "Choose a valid due date.");
+    if (!form.items.length || form.items.some((line) => !line.product || !Number.isFinite(Number(line.quantity)) || Number(line.quantity) <= 0)) {
       return Alert.alert("Check invoice lines", "Choose a product and enter a quantity greater than zero for every line.");
     }
+    if (form.items.some((line) => line.rate !== "" && (!Number.isFinite(Number(line.rate)) || Number(line.rate) < 0))) {
+      return Alert.alert("Invalid rate", "Enter a valid rate of zero or more for every product.");
+    }
     if (form.items.some((line) => {
-      const rate = Number(line.gst_rate ?? products.find((item) => String(item.id) === line.product)?.gst_rate);
-      return !Number.isFinite(rate) || rate < 0 || rate > 100;
+      const rates = [line.cgst_rate, line.sgst_rate, line.igst_rate].filter((rate) => rate !== "" && rate != null);
+      const gstRates = rates.length
+        ? rates.map(Number)
+        : [Number(line.gst_rate === "" ? products.find((item) => String(item.id) === line.product)?.gst_rate : line.gst_rate)];
+      return gstRates.some((rate) => !Number.isFinite(rate) || rate < 0 || rate > 100)
+        || gstRates.reduce((total, rate) => total + rate, 0) > 100;
     })) {
       return Alert.alert("Invalid GST", "Each GST percentage must be from 0% to 100%.");
     }
@@ -337,7 +387,11 @@ export function InvoiceFormScreen({ navigation, route }) {
         <Text style={styles.formLabel}>CUSTOMER *</Text>
         <ChoiceButton label={customer ? `${customer.name || "Unnamed customer"} · ${customer.state || "State not set"} · PIN ${customer.pincode || "not set"}` : "Choose customer"} onPress={() => setProductPicker({ type: "customer" })} />
         <Input label="Invoice date (YYYY-MM-DD)" value={form.invoice_date} onChangeText={(invoice_date) => setForm((current) => ({ ...current, invoice_date }))} autoCapitalize="none" />
-        <Input label="Due date (YYYY-MM-DD)" value={form.due_date} onChangeText={(due_date) => setForm((current) => ({ ...current, due_date }))} autoCapitalize="none" />
+        <Text style={styles.formLabel}>DUE DATE</Text>
+        <Pressable accessibilityRole="button" accessibilityLabel={form.due_date || "Select due date"} onPress={openDueDatePicker} style={styles.choice}>
+          <Text style={[styles.choiceText, !form.due_date && styles.choicePlaceholder]}>{form.due_date || "Select due date (optional)"}</Text>
+          <Text style={styles.chevron}>⌄</Text>
+        </Pressable>
         <Input label="Vehicle number" value={form.vehicle_number} onChangeText={(vehicle_number) => setForm((current) => ({ ...current, vehicle_number }))} />
         <Input label="Mobile number" value={form.mobile_number || customer?.mobile} onChangeText={(mobile_number) => setForm((current) => ({ ...current, mobile_number }))} keyboardType="phone-pad" />
         <Text style={styles.supply}>{customer ? `Place of supply: ${customer.state} · ${interstate ? "IGST" : "CGST + SGST"}` : "GST type follows supplier and customer state."}</Text>
@@ -345,7 +399,7 @@ export function InvoiceFormScreen({ navigation, route }) {
       <View style={styles.sectionHeader}><Text style={styles.section}>Invoice products</Text><Pressable onPress={() => setForm((current) => ({ ...current, items: [...current.items, { product: "", quantity: "1", rate: "", gst_rate: "", cgst_rate: "", sgst_rate: "", igst_rate: "" }] }))}><Text style={styles.addLine}>＋ Add line</Text></Pressable></View>
       {form.items.map((line, index) => {
         const product = products.find((item) => String(item.id) === line.product);
-        const gstRate = line.gst_rate === "" ? Number(product?.gst_rate || 0) : Number(line.gst_rate);
+        const gstRate = itemGstRate(line, product);
         return <Card key={index} style={styles.lineForm}>
           <View style={styles.sectionHeader}><Text style={styles.lineTitle}>Product {index + 1}</Text>{form.items.length > 1 && <Pressable onPress={() => setForm((current) => ({ ...current, items: current.items.filter((_, i) => i !== index) }))}><Text style={styles.removeLine}>Remove</Text></Pressable>}</View>
           <ChoiceButton label={product ? `${product.name} · HSN ${product.hsn_code}` : "Choose product"} onPress={() => setProductPicker({ type: "product", index })} />
@@ -362,30 +416,59 @@ export function InvoiceFormScreen({ navigation, route }) {
       <Input label="Invoice notes" value={form.notes} onChangeText={(notes) => setForm((current) => ({ ...current, notes }))} multiline />
       <Card style={styles.totals}>
         <Total label="Taxable value" value={totals.taxable} />
-        {interstate ? <>
-          <Total label="CGST (0%)" value={0} />
-          <Total label="SGST (0%)" value={0} />
-          <Total label={`IGST (${formatRate(igstRate)}%)`} value={totals.igst} />
-        </> : <>
-          <Total label={`CGST (${formatRate(cgstRate)}%)`} value={totals.cgst} />
-          <Total label={`SGST (${formatRate(sgstRate)}%)`} value={totals.sgst} />
-          <Total label="IGST (0%)" value={0} />
-        </>}
+        <Total label={`CGST (${formatRate(cgstRate)}%)`} value={totals.cgst} />
+        <Total label={`SGST (${formatRate(sgstRate)}%)`} value={totals.sgst} />
+        <Total label={`IGST (${formatRate(igstRate)}%)`} value={totals.igst} />
         <Total label={`Total GST (${formatRate(gstRate)}%)`} value={totals.cgst + totals.sgst + totals.igst} />
         <View style={styles.totalDivider} />
         <Total label="Grand total" value={totals.grand} strong />
       </Card>
       <Button title={saving ? "Saving invoice…" : id ? "Save changes" : "Create invoice"} onPress={submit} loading={saving} />
       <Button title="Cancel" variant="secondary" onPress={() => navigation.goBack()} />
-      <FormModal visible={Boolean(productPicker)} title={productPicker?.type === "customer" ? "Choose customer" : "Choose product"} onClose={() => setProductPicker(null)}>
-        {(productPicker?.type === "customer" ? customers : products).map((item) => (
-          <Pressable key={item.id} onPress={() => productPicker.type === "customer" ? (setForm((current) => ({ ...current, customer: String(item.id) })), setProductPicker(null)) : chooseProduct(productPicker.index, item)} style={styles.pickerRow}>
-            <Text style={styles.pickerTitle}>{item.name || (productPicker.type === "customer" ? "Unnamed customer" : "Unnamed product")}</Text>
-            <Text style={styles.pickerMeta}>{productPicker.type === "customer" ? `${item.state || "State unset"} · PIN ${item.pincode || "—"}` : `HSN ${item.hsn_code} · ${money(item.default_price)} · GST ${item.gst_rate}%`}</Text>
+      <FormModal visible={Boolean(productPicker)} title={pickerType === "customer" ? "Choose customer" : "Choose product"} onClose={() => setProductPicker(null)}>
+        {pickerItems.map((item) => (
+          <Pressable key={item.id} onPress={() => {
+            if (pickerType === "customer") {
+              setForm((current) => ({ ...current, customer: String(item.id) }));
+              setProductPicker(null);
+            } else if (pickerType === "product") {
+              chooseProduct(productPicker.index, item);
+            }
+          }} style={styles.pickerRow}>
+            <Text style={styles.pickerTitle}>{item.name || (pickerType === "customer" ? "Unnamed customer" : "Unnamed product")}</Text>
+            <Text style={styles.pickerMeta}>{pickerType === "customer" ? `${item.state || "State unset"} · PIN ${item.pincode || "—"}` : `HSN ${item.hsn_code} · ${money(item.default_price)} · GST ${item.gst_rate}%`}</Text>
           </Pressable>
         ))}
-        {!(productPicker?.type === "customer" ? customers : products).length && <Empty title="No records available" subtitle="Add customers and active products before creating an invoice." />}
+        {pickerType && !pickerItems.length && <Empty title="No records available" subtitle="Add customers and active products before creating an invoice." />}
       </FormModal>
+      {showDueDatePicker && (
+        <FormModal visible title="Select due date" onClose={() => setShowDueDatePicker(false)}>
+          <View style={styles.calendarHeader}>
+            <Pressable accessibilityRole="button" accessibilityLabel="Previous month" onPress={() => setPickerMonth((date) => new Date(date.getFullYear(), date.getMonth() - 1, 1))}><Text style={styles.calendarArrow}>‹</Text></Pressable>
+            <Text style={styles.calendarTitle}>{pickerMonth.toLocaleDateString("en", { month: "long", year: "numeric" })}</Text>
+            <Pressable accessibilityRole="button" accessibilityLabel="Next month" onPress={() => setPickerMonth((date) => new Date(date.getFullYear(), date.getMonth() + 1, 1))}><Text style={styles.calendarArrow}>›</Text></Pressable>
+          </View>
+          <View style={styles.calendarGrid}>
+            {["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].map((day) => <Text key={day} style={styles.calendarWeekday}>{day}</Text>)}
+            {calendarDays(pickerMonth).map((day, index) => {
+              const date = day && new Date(pickerMonth.getFullYear(), pickerMonth.getMonth(), day);
+              const selected = date && localDate(date) === form.due_date;
+              return day ? (
+                <Pressable key={day} accessibilityRole="button" accessibilityLabel={localDate(date)} onPress={() => {
+                  setDueDate(date);
+                  setShowDueDatePicker(false);
+                }} style={[styles.calendarCell, selected && styles.calendarSelected]}>
+                  <Text style={[styles.calendarDay, selected && styles.calendarSelectedText]}>{day}</Text>
+                </Pressable>
+              ) : <View key={`blank-${index}`} style={styles.calendarCell} />;
+            })}
+          </View>
+          <Button title="Clear due date" variant="secondary" disabled={!form.due_date} onPress={() => {
+            setForm((current) => ({ ...current, due_date: "" }));
+            setShowDueDatePicker(false);
+          }} />
+        </FormModal>
+      )}
     </Page>
   );
 }
@@ -445,7 +528,17 @@ const styles = StyleSheet.create({
   taxableValue: { color: colors.ink, fontWeight: "800", fontSize: 12, marginRight: "auto" },
   choice: { minHeight: 48, backgroundColor: colors.white, borderWidth: 1, borderColor: colors.line, borderRadius: 11, paddingHorizontal: 12, flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: 8 },
   choiceText: { color: colors.ink, fontSize: 14, flex: 1 },
+  choicePlaceholder: { color: "#9aa8b5" },
   chevron: { color: colors.muted, fontSize: 20, marginLeft: 10 },
+  calendarHeader: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: 14 },
+  calendarArrow: { color: colors.navy, fontSize: 30, paddingHorizontal: 14 },
+  calendarTitle: { color: colors.ink, fontSize: 16, fontWeight: "800" },
+  calendarGrid: { flexDirection: "row", flexWrap: "wrap", marginBottom: 18 },
+  calendarWeekday: { width: "14.285%", textAlign: "center", color: colors.muted, fontSize: 11, fontWeight: "700", paddingVertical: 8 },
+  calendarCell: { width: "14.285%", aspectRatio: 1, alignItems: "center", justifyContent: "center" },
+  calendarSelected: { backgroundColor: colors.navy, borderRadius: 24 },
+  calendarDay: { color: colors.ink, fontSize: 14 },
+  calendarSelectedText: { color: colors.white, fontWeight: "800" },
   pickerRow: { paddingVertical: 14, borderBottomWidth: 1, borderBottomColor: colors.line },
   pickerTitle: { color: colors.ink, fontSize: 15, fontWeight: "700" },
   pickerMeta: { color: colors.muted, fontSize: 12, marginTop: 4 },
